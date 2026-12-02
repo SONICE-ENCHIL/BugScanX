@@ -1,209 +1,315 @@
-import ssl
+"""
+Enhanced host information gathering with WAF detection and technology fingerprinting.
+"""
+
+import asyncio
 import socket
-import http.client
+import ssl
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set
+
 import requests
 from rich import print
+from rich.panel import Panel
+from rich.table import Table
+
+from bugscanx.config import get_config
 from bugscanx.utils.prompts import get_input
+from bugscanx.intelligence.waf_detector import detect_waf, WAFDetectionResult
+from bugscanx.intelligence.tech_fingerprint import fingerprint_technology, FingerprintResult
+from bugscanx.intelligence.cert_transparency import get_subdomains_from_ct
+from bugscanx.utils.async_http import get_http_client
 
 
-class HostScanner:
+@dataclass
+class HostInfo:
+    """Complete host information."""
+    host: str
+    ip: str = ""
+    protocol: str = "https"
+    ports: List[int] = field(default_factory=list)
+    http_info: Dict = field(default_factory=dict)
+    cdn_info: Dict = field(default_factory=dict)
+    ssl_info: Dict = field(default_factory=dict)
+    waf_info: Optional[WAFDetectionResult] = None
+    tech_info: Optional[FingerprintResult] = None
+    ct_subdomains: Set[str] = field(default_factory=set)
+    headers: Dict[str, str] = field(default_factory=dict)
+
+
+class EnhancedHostScanner:
+    """Enhanced host scanner with WAF detection and technology fingerprinting."""
+
     CDN_PROVIDERS = {
         "Cloudflare": {
-            "headers": ["cf-ray", "cf-cache-status", "cf-request-id", "cf-visitor", "cf-connecting-ip", "cf-ipcountry", "cf-railgun", "cf-polished", "cf-apo-via"],
-            "cname": ["cloudflare.net", "cloudflare.com", "cloudflare-dns.com"]
+            "headers": ["cf-ray", "cf-cache-status", "cf-request-id", "cf-visitor",
+                        "cf-connecting-ip", "cf-ipcountry", "cf-railgun", "cf-polished",
+                        "cf-apo-via", "__cf_bm"],
+            "cname": ["cloudflare.net", "cloudflare.com", "cloudflare-dns.com"],
         },
         "Amazon CloudFront": {
-            "headers": ["x-amz-cf-id", "x-amz-cf-pop", "x-amz-request-id"],
-            "cname": ["cloudfront.net", "amazonaws.com"]
+            "headers": ["x-amz-cf-id", "x-amz-cf-pop", "x-amz-request-id", "x-amz-id-2"],
+            "cname": ["cloudfront.net", "amazonaws.com"],
         },
-        "Google": {
-            "headers": ["x-goog-cache-status", "x-goog-generation", "x-goog-metageneration", "x-guploader-uploadid"],
-            "cname": ["googleusercontent.com", "googlevideo.com", "google.com", "gstatic.com", "googleapis.com"]
+        "Google Cloud CDN": {
+            "headers": ["x-goog-cache-status", "x-goog-generation", "x-goog-metageneration",
+                        "x-guploader-uploadid", "via"],
+            "cname": ["googleusercontent.com", "googlevideo.com", "google.com", "gstatic.com",
+                      "googleapis.com", "ggpht.com"],
         },
         "Akamai": {
-            "headers": ["x-akamai-transformed", "akamai-cache-status", "akamai-origin-hop", "x-akamai-request-id", "x-akamai-ssl-client-sid", "akamai-grn", "x-akamai-config-log-detail"],
-            "cname": ["akamai.net", "edgekey.net", "edgesuite.net", "akamaized.net", "akamaiedge.net", "akamaitechnologies.com", "akamaihd.net"]
+            "headers": ["x-akamai-transformed", "akamai-cache-status", "akamai-origin-hop",
+                        "x-akamai-request-id", "x-akamai-ssl-client-sid", "akamai-grn",
+                        "x-akamai-config-log-detail", "true-client-ip"],
+            "cname": ["akamai.net", "edgekey.net", "edgesuite.net", "akamaized.net",
+                      "akamaiedge.net", "akamaihd.net", "akamaitechnologies.com"],
         },
         "Fastly": {
-            "headers": ["fastly-debug", "x-served-by", "x-cache-hits", "x-timer", "fastly-ff", "x-fastly-request-id"],
-            "cname": ["fastly.net", "fastlylb.net"]
+            "headers": ["fastly-debug", "x-served-by", "x-cache-hits", "x-timer",
+                        "fastly-ff", "x-fastly-request-id", "fastly-restarts"],
+            "cname": ["fastly.net", "fastlylb.net"],
         },
-        "Microsoft Azure": {
-            "headers": ["x-azure-ref", "x-azure-requestid", "x-msedge-ref", "x-ec-custom-error", "x-azure-fdid"],
-            "cname": ["azureedge.net", "msedge.net", "azure-edge.net", "trafficmanager.net", "azurefd.net"]
+        "Microsoft Azure Front Door": {
+            "headers": ["x-azure-ref", "x-azure-requestid", "x-msedge-ref",
+                        "x-ec-custom-error", "x-azure-fdid", "x-azure-socketip"],
+            "cname": ["azureedge.net", "msedge.net", "azure-edge.net", "trafficmanager.net",
+                      "azurefd.net"],
         },
         "BunnyCDN": {
-            "headers": ["cdn-pullzone", "cdn-uid", "cdn-requestid", "cdn-cache", "cdn-zone", "bunnycdn-cache-tag"],
-            "cname": ["b-cdn.net"]
+            "headers": ["cdn-pullzone", "cdn-uid", "cdn-requestid", "cdn-cache",
+                        "cdn-zone", "bunnycdn-cache-tag"],
+            "cname": ["bunnycdn.com", "b-cdn.net"],
         },
-        "Sucuri": {
-            "headers": ["x-sucuri-id", "x-sucuri-cache", "x-sucuri-block", "server-sucuri"],
-            "cname": ["sucuri.net"]
+        "StackPath (MaxCDN)": {
+            "headers": ["x-hw", "x-cdn", "x-maxcdn"],
+            "cname": ["stackpathcdn.com", "maxcdn.com", "netdna-cdn.com", "netdna-ssl.com"],
         },
-        "Imperva": {
-            "headers": ["x-iinfo", "incap-ses", "visid-incap"],
-            "cname": ["incapdns.net", "imperva.com", "impervadns.net"]
+        "KeyCDN": {
+            "headers": ["x-cdn", "x-keycdn"],
+            "cname": ["keycdn.net", "kxcdn.com"],
         },
-        "Cachefly": {
-            "headers": ["x-cf-", "server-cachefly"],
-            "cname": ["cachefly.net"]
+        "CDN77": {
+            "headers": ["cdn77-", "x-cdn77"],
+            "cname": ["cdn77.com", "cdn77.net"],
         },
-        "Alibaba": {
-            "headers": ["ali-cdn-", "x-oss-", "server-tengine"],
-            "cname": ["alikunlun.com", "alicdn.com"]
+        "CloudFront (AWS)": {
+            "headers": ["x-amz-cf-id", "x-amz-cf-pop"],
+            "cname": ["cloudfront.net"],
         },
-        "Tencent": {
-            "headers": ["x-nws-", "x-daa-tunnel"],
-            "cname": ["qcloudcdn.com", "myqcloud.com"]
-        }
+        "Vercel / Now": {
+            "headers": ["x-vercel-id", "x-vercel-cache"],
+            "cname": ["vercel.app", "now.sh"],
+        },
+        "Netlify": {
+            "headers": ["x-nf-request-id"],
+            "cname": ["netlify.app", "netlify.com"],
+        },
     }
 
-    def __init__(self, host, protocol="https", method_list=None):
+    def __init__(self, host: str, protocol: str = "https", methods: Optional[List[str]] = None):
         self.host = host
         self.protocol = protocol
-        self.url = f"{protocol}://{host}"
-        self.method_list = method_list
-        self.http_headers = {}
+        self.methods = methods or ["GET", "HEAD"]
+        self.info = HostInfo(host=host, protocol=protocol)
 
-    def get_ips(self):
+    def get_ips(self) -> bool:
+        """Resolve host to IP addresses."""
         try:
-            ips = socket.getaddrinfo(self.host, None)
+            ips = socket.getaddrinfo(self.host, None, socket.AF_INET)
             unique_ips = list(set(ip[4][0] for ip in ips))
-            print("[bold white]\nIPs:[/bold white]")
-            for ip in unique_ips:
-                print(f"  • {ip}")
+            self.info.ip = ", ".join(unique_ips)
+            print(f"[bold white]Resolved IPs:[/bold white] {self.info.ip}")
             return True
         except socket.gaierror as e:
-            print(f"[bold red] Error resolving hostname: {e}[/bold red]")
+            print(f"[bold red]Failed to resolve host: {e}[/bold red]")
             return False
 
-    def get_cname_records(self):
-        try:
-            result = []
-            answers = socket.getaddrinfo(self.host, None)
-            for answer in answers:
-                try:
-                    cname = socket.gethostbyaddr(answer[4][0])[0]
-                    result.append(cname.lower())
-                except (socket.herror, socket.gaierror):
-                    continue
-            return result
-        except (socket.herror, socket.gaierror):
-            return []
+    async def get_http_info_async(self):
+        """Get HTTP information asynchronously."""
+        client = await get_http_client()
+        protocol = self.protocol
+        port = 443 if protocol == "https" else 80
+        url = f"{protocol}://{self.host}:{port}" if port not in (80, 443) else f"{protocol}://{self.host}"
 
-    def get_cdn(self):
-        try:
-            detected_cdns = set()
-            
-            if self.http_headers:
-                headers = {k.lower(): v.lower() for k, v in self.http_headers.items()}
-            else:
-                response = requests.get(self.url, timeout=5)
-                headers = {k.lower(): v.lower() for k, v in response.headers.items()}
-            
-            cnames = self.get_cname_records()
-            
-            for provider, indicators in self.CDN_PROVIDERS.items():
-                if any(header.lower() in headers.keys() for header in indicators['headers']):
-                    detected_cdns.add(provider)
-                    continue
-                
-                if any(cname_pattern in cname for cname in cnames 
-                      for cname_pattern in indicators['cname']):
-                    detected_cdns.add(provider)
-            
-            if detected_cdns:
-                print("[bold white]\nCDNs:[/bold white]")
-                for cdn in detected_cdns:
-                    print(f"  • {cdn}")
-            else:
-                print("[bold white]\nNo known CDN[/bold white]")
-                
-        except requests.exceptions.RequestException as e:
-            print(f"[bold red] Error checking CDN: {e}[/bold red]")
-
-    def get_http_info(self):
-        def check_method(method):
+        for method in self.methods:
             try:
-                response = requests.request(method, self.url, timeout=5)
-                return method, response.status_code, dict(response.headers)
-            except requests.exceptions.RequestException as e:
-                return method, 0, {'error': str(e)}
-        
-        with ThreadPoolExecutor(max_workers=len(self.method_list)) as executor:
-            futures = {
-                executor.submit(check_method, method): method 
-                for method in self.method_list
-            }
-            
-            for future in as_completed(futures):
-                method, status_code, headers = future.result()
+                async with client.request(method.upper(), url) as (response, body):
+                    if response:
+                        self.info.headers = dict(response.headers)
+                        self.info.http_info[method.upper()] = {
+                            "status_code": response.status,
+                            "headers": dict(response.headers),
+                            "body_length": len(body),
+                            "body_preview": body[:500].decode("utf-8", errors="ignore"),
+                        }
 
-                if method == "GET" and status_code > 0 and 'error' not in headers:
-                    self.http_headers = headers
-                
-                status_desc = http.client.responses.get(status_code, 'Unknown Status Code')
-                print(f"\n[bold yellow]Method: {method}[/bold yellow] | [bold magenta]Status: {status_code} {status_desc}[/bold magenta]")
-                
-                if 'error' in headers:
-                    print(f"  [bold red]Error: {headers['error']}[/bold red]")
-                else:
-                    if headers:
-                        print("  [bold white]Headers:[/bold white]")
-                        for header_name, header_value in headers.items():
-                            print(f"    {header_name}: {header_value}")
+                        # Detect CDN
+                        self._detect_cdn(dict(response.headers))
+
+                        # Detect WAF
+                        self.info.waf_info = await detect_waf(
+                            self.host, port, client, aggressive=False
+                        )
+
+                        # Fingerprint technology
+                        self.info.tech_info = await fingerprint_technology(
+                            self.host, port, client
+                        )
+
+                        # Get CT subdomains
+                        self.info.ct_subdomains = await get_subdomains_from_ct(self.host)
+
+                        print(f"\n[bold green]{method.upper()} Response:[/bold green]")
+                        print(f"  Status: {response.status}")
+                        print(f"  Server: {response.headers.get('server', 'Unknown')}")
+                        print(f"  Content-Type: {response.headers.get('content-type', 'Unknown')}")
+                        print(f"  Content-Length: {len(body)}")
+
+                        if self.info.waf_info and self.info.waf_info.detected:
+                            print(f"\n[bold yellow]WAF Detected:[/bold yellow] {self.info.waf_info.waf_name} (confidence: {self.info.waf_info.confidence:.0%})")
+
+                        break  # Use first successful method
+
+            except Exception as e:
+                print(f"[dim]{method.upper()} failed: {e}[/dim]")
+
+    def _detect_cdn(self, headers: Dict[str, str]):
+        """Detect CDN from headers."""
+        headers_lower = {k.lower(): v.lower() for k, v in headers.items()}
+
+        for cdn, signatures in self.CDN_PROVIDERS.items():
+            # Check headers
+            for header in signatures["headers"]:
+                if header.lower() in headers_lower:
+                    self.info.cdn_info[cdn] = {
+                        "detected_by": "header",
+                        "header": header,
+                        "value": headers_lower[header.lower()],
+                    }
+                    print(f"[bold cyan]CDN Detected:[/bold cyan] {cdn} (via {header} header)")
+
+            # Check CNAME (would need DNS lookup)
+            # This is a placeholder for future enhancement
 
     def get_sni_info(self):
-        if self.protocol != "https":
-            return
-        
+        """Get SSL/TLS certificate information."""
         try:
-            context = ssl.create_default_context()
-            with socket.create_connection((self.host, 443)) as sock:
-                with context.wrap_socket(sock, server_hostname=self.host) as ssock:
-                    sni_info = {
-                        'version': ssock.version(),
-                        'cipher': ssock.cipher(),
-                        'cert': ssock.getpeercert()
-                    }
-                    
-                    print(f"[bold white]SSL Version:[/bold white] {sni_info['version']}")
-                    print(f"[bold white]Cipher Suite:[/bold white] {sni_info['cipher'][0]}")
-                    print(f"[bold white]Cipher Bits:[/bold white] {sni_info['cipher'][1]}")
-                    
-                    cert = sni_info['cert']
-                    
-                    def parse_cert_field(field):
-                        return {item[0]: item[1] if len(item) > 1 else '' for item in field}
-                    
-                    print(f"[bold white]Subject:[/bold white] {parse_cert_field(cert.get('subject', []))}")
-                    print(f"[bold white]Issuer:[/bold white] {parse_cert_field(cert.get('issuer', []))}")
-                    print(f"[bold white]Serial Number:[/bold white] {cert.get('serialNumber', 'N/A')}")
-                    
-        except Exception as e:
-            print(f"[bold red] Error getting SSL info: {e}[/bold red]")
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(5)
+                sock.connect((self.host, 443))
+                context = ssl.create_default_context()
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
 
-    def scan(self):
+                with context.wrap_socket(sock, server_hostname=self.host) as ssock:
+                    cert = ssock.getpeercert()
+                    cipher = ssock.cipher()
+                    version = ssock.version()
+
+                    self.info.ssl_info = {
+                        "version": version,
+                        "cipher": cipher[0] if cipher else "Unknown",
+                        "cipher_bits": cipher[1] if cipher else 0,
+                        "cert": cert,
+                    }
+
+                    print(f"\n[bold white]SSL/TLS Information:[/bold white]")
+                    print(f"  Version: {version}")
+                    print(f"  Cipher: {cipher[0] if cipher else 'Unknown'} ({cipher[1] if cipher else 0} bits)")
+
+                    if cert:
+                        print(f"  Subject: {dict(cert.get('subject', [{}])[0]) if cert.get('subject') else 'N/A'}")
+                        print(f"  Issuer: {dict(cert.get('issuer', [{}])[0]) if cert.get('issuer') else 'N/A'}")
+                        print(f"  Valid From: {cert.get('notBefore', 'N/A')}")
+                        print(f"  Valid Until: {cert.get('notAfter', 'N/A')}")
+                        print(f"  Serial: {cert.get('serialNumber', 'N/A')}")
+
+                        # Check SANs
+                        san = []
+                        for ext in cert.get("subjectAltName", []):
+                            san.append(ext[1])
+                        if san:
+                            print(f"  SANs: {', '.join(san[:10])}{'...' if len(san) > 10 else ''}")
+
+        except Exception as e:
+            print(f"[bold red]Error getting SSL info: {e}[/bold red]")
+
+    def print_summary(self):
+        """Print formatted summary."""
+        print(f"\n[bold cyan]{'='*60}[/bold cyan]")
+        print(f"[bold cyan]HOST INFORMATION SUMMARY[/bold cyan]")
+        print(f"[bold cyan]{'='*60}[/bold cyan]")
+
+        # Basic info
+        table = Table(show_header=False, box=None)
+        table.add_column("Property", style="bold yellow")
+        table.add_column("Value", style="white")
+
+        table.add_row("Host", self.info.host)
+        table.add_row("IP(s)", self.info.ip)
+        table.add_row("Protocol", self.info.protocol.upper())
+
+        if self.info.http_info:
+            for method, data in self.info.http_info.items():
+                table.add_row(f"{method} Status", str(data.get("status_code", "N/A")))
+                table.add_row(f"{method} Server", data.get("headers", {}).get("server", "N/A"))
+
+        if self.info.cdn_info:
+            cdn_names = ", ".join(self.info.cdn_info.keys())
+            table.add_row("CDN", cdn_names)
+
+        if self.info.waf_info and self.info.waf_info.detected:
+            table.add_row("WAF", f"{self.info.waf_info.waf_name} ({self.info.waf_info.confidence:.0%})")
+
+        if self.info.tech_info:
+            # Server
+            if self.info.tech_info.server:
+                table.add_row("Server Tech", f"{self.info.tech_info.server.name} {self.info.tech_info.server.version or ''}")
+
+            # Categories
+            categories = {}
+            for tech in self.info.tech_info.technologies:
+                if tech.category not in categories:
+                    categories[tech.category] = []
+                categories[tech.category].append(f"{tech.name} {tech.version or ''}")
+
+            for cat, techs in categories.items():
+                if techs:
+                    table.add_row(cat.capitalize(), ", ".join(techs[:5]) + ("..." if len(techs) > 5 else ""))
+
+        if self.info.ct_subdomains:
+            table.add_row("CT Subdomains", f"{len(self.info.ct_subdomains)} found")
+
+        print(table)
+
+    async def scan(self):
+        """Run complete scan."""
+        print(f"\n[bold cyan]Scanning {self.host}...[/bold cyan]")
+
         if not self.get_ips():
             return
-            
-        self.get_http_info()
-        self.get_cdn()
+
+        await self.get_http_info_async()
         self.get_sni_info()
+        self.print_summary()
 
 
-def main():
+async def main():
+    """Main entry point for host info module."""
     host = get_input("Enter host", validators="required")
     protocol = get_input("Select protocol", input_type="choice", choices=["http", "https"])
     available_methods = ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "TRACE", "PATCH"]
     method_list = get_input(
         "Select HTTP method(s)",
         input_type="choice",
-        multiselect=True, 
+        multiselect=True,
         choices=available_methods,
-        transformer=lambda result: ', '.join(result) if isinstance(result, list) else result
     )
 
-    scanner = HostScanner(host, protocol, method_list)
-    scanner.scan()
+    scanner = EnhancedHostScanner(host, protocol, method_list)
+    await scanner.scan()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

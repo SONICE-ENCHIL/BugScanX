@@ -1,3 +1,7 @@
+"""
+Port scanner module for BugScanX.
+"""
+
 import socket
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from rich.console import Console
@@ -18,16 +22,21 @@ COMMON_PORTS = [
 ]
 
 
-def scan_port(ip, port):
+def scan_port(ip: str, port: int, timeout: float = 1.0) -> Optional[int]:
+    """Scan a single port."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(1)
+            sock.settimeout(timeout)
             return port if sock.connect_ex((ip, port)) == 0 else None
-    except:
+    except Exception:
         return None
 
 
-def main():    
+def main():
+    """Main port scanner function."""
+    from bugscanx import ascii
+    ascii("PORT SCANNER")
+
     target = get_input("Enter target", validators="required")
     try:
         ip = socket.gethostbyname(target)
@@ -41,18 +50,30 @@ def main():
     scan_type = get_input(
         "Select scan type",
         input_type="choice",
-        choices=["Common ports", "All ports (1-65535)"]
+        choices=["Common ports", "All ports (1-65535)", "Custom range"]
     )
-    ports = COMMON_PORTS if scan_type == "Common ports" else range(1, 65535)
-    
+
+    if scan_type == "Common ports":
+        ports = COMMON_PORTS
+    elif scan_type == "All ports (1-65535)":
+        ports = range(1, 65536)
+    else:
+        start = int(get_input("Start port", validators="number", default="1"))
+        end = int(get_input("End port", validators="number", default="65535"))
+        ports = range(start, end + 1)
+
+    threads = int(get_input("Threads", validators="number", default="100"))
+    timeout = float(get_input("Timeout (seconds)", validators="number", default="1"))
+
     console.print(
         f"\n[bold green] Target Info:[/]\n"
         f" • Host: {target}\n"
         f" • IP: {ip}\n"
     )
-    console.print(f"[bold blue] Starting scan...[/]\n")
-    
+    console.print(f"[bold blue] Starting scan on {len(ports)} ports...[/]\n")
+
     open_ports = []
+
     with Progress(
         TextColumn("[bold blue]│[/] {task.description}"),
         BarColumn(complete_style="green"),
@@ -62,14 +83,19 @@ def main():
         transient=True,
     ) as progress:
         task = progress.add_task(" Scanning ports", total=len(ports))
-        
-        with ThreadPoolExecutor(max_workers=100) as executor:
-            futures = [executor.submit(scan_port, ip, port) for port in ports]
+
+        with ThreadPoolExecutor(max_workers=threads) as executor:
+            futures = {executor.submit(scan_port, ip, port, timeout): port for port in ports}
             for future in as_completed(futures):
+                port = futures[future]
                 if result := future.result():
                     open_ports.append(result)
                     progress.console.print(f" [green]✓[/] Port {result} is open")
                 progress.advance(task)
 
-    if not open_ports:
-        console.print("\n[yellow] No open ports found.[/]\n")
+    if open_ports:
+        console.print(f"\n[bold green] Open Ports: {', '.join(map(str, sorted(open_ports)))}[/]")
+    else:
+        console.print("\n[yellow] No open ports found.[/]")
+
+    input("\n[yellow]Press Enter to continue...[/yellow]")

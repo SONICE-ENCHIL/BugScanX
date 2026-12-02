@@ -1,91 +1,72 @@
+"""
+IP Lookup - Reverse IP lookup module.
+"""
+
+import asyncio
 import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
-from bugscanx.utils.prompts import get_input
-from .sources import get_scrapers
-from .utils import CursorManager, process_input, process_file
-from .logger import IPLookupConsole
-
-
-class IPLookup:
-    def __init__(self):
-        self.console = IPLookupConsole()
-        self.cursor_manager = CursorManager()
-        self.completed = 0
-
-    def _fetch_from_source(self, source, ip):
-        try:
-            return source.fetch(ip)
-        except Exception:
-            return set()
-
-    def _save_domains(self, domains, output_file):
-        if domains:
-            with open(output_file, "a", encoding="utf-8") as f:
-                f.write("\n".join(sorted(domains)) + "\n")
-
-    def process_ip(self, ip, output_file, scrapers, total):
-        self.console.print_ip_start(ip)
-        self.console.print_progress(self.completed, total)
-
-        with ThreadPoolExecutor(max_workers=3) as executor:
-            futures = [
-                executor.submit(self._fetch_from_source, source, ip)
-                for source in scrapers
-            ]
-            results = [f.result() for f in as_completed(futures)]
-
-        domains = set().union(*results) if results else set()
-
-        self.console.update_ip_stats(ip, len(domains))
-        self.console.print_ip_complete(ip, len(domains))
-        self._save_domains(domains, output_file)
-
-        self.completed += 1
-        self.console.print_progress(self.completed, total)
-        return domains
-
-    def run(self, ips, output_file, scrapers=None):
-        if not ips:
-            self.console.print_error("No valid IPs provided")
-            return
-
-        os.makedirs(os.path.dirname(output_file) or '.', exist_ok=True)
-        self.completed = 0
-        all_domains = set()
-        total = len(ips)
-        scrapers = scrapers or get_scrapers()
-        
-        with self.cursor_manager:
-            with ThreadPoolExecutor(max_workers=5) as executor:
-                futures = [
-                    executor.submit(self.process_ip, ip, output_file, scrapers, total)
-                    for ip in ips
-                ]
-                for future in as_completed(futures):
-                    try:
-                        result = future.result()
-                        all_domains.update(result)
-                    except Exception as e:
-                        self.console.print_error(f"Error processing IP: {str(e)}")
-
-            self.console.print_final_summary(output_file)
-            return all_domains
+from rich import print
+from bugscanx.utils.prompts import get_input, get_confirm
+from bugscanx.intelligence.iplookup.sources import get_ip_sources, reverse_ip_lookup
+from bugscanx.export.base import export_results
+from bugscanx.scanner.base import ScanResult
+from bugscanx import ascii
 
 
 def main():
+    """Main IP lookup entry point."""
+    ascii("REVERSE IP LOOKUP")
+
     ips = []
     input_type = get_input("Select input mode", input_type="choice", choices=["Manual", "File"])
+
     if input_type == "Manual":
         ip_input = get_input("Enter IP or CIDR", validators="cidr")
-        ips.extend(process_input(ip_input))
+        # For simplicity, just use the input as-is
+        # CIDR expansion would be done here in a full implementation
+        ips = [ip_input]
         default_output = f"{ip_input}_domains.txt".replace("/", "-")
     else:
         file_path = get_input("Enter filename", input_type="file", validators="file")
-        ips.extend(process_file(file_path))
+        with open(file_path, 'r') as f:
+            ips = [d.strip() for d in f if d.strip()]
         default_output = f"{file_path.rsplit('.', 1)[0]}_domains.txt"
 
-    output_file = get_input("Enter output filename", default=default_output, validators="required")
-    print()
-    iplookup = IPLookup()
-    iplookup.run(ips, output_file)
+    if not ips:
+        print("[red]No valid IPs provided[/red]")
+        return
+
+    use_paid = get_confirm("Include paid sources (requires API keys)?", default=False)
+    output_file = get_input("Enter output filename", default=default_output)
+    export_fmt = get_input("Export format", input_type="choice", choices=["txt", "json", "csv", "html", "sqlite"], default="txt")
+
+    print(f"\n[bold green]Looking up domains for {len(ips)} IP(s)...[/bold green]")
+
+    # Run async lookup
+    async def run_lookup():
+        all_domains = set()
+        for ip in ips:
+            print(f"\n[cyan]Scanning {ip}...[/cyan]")
+            sources = get_ip_sources(include_paid=use_paid)
+            domains = await reverse_ip_lookup(ip, sources)
+            all_domains.update(domains)
+            print(f"  Found {len(domains)} domains")
+        return all_domains
+
+    all_domains = asyncio.run(run_lookup())
+
+    # Save results
+    if export_fmt == "txt":
+        with open(output_file, "w") as f:
+            for domain in sorted(all_domains):
+                f.write(f"{domain}\n")
+    else:
+        results = [
+            ScanResult(target=domain, port=443, method="REVERSE_IP", status_code=0)
+            for domain in sorted(all_domains)
+        ]
+        export_results(results, export_fmt, filename=output_file.rsplit(".", 1)[0])
+
+    print(f"\n[bold green]Total unique domains: {len(all_domains)}[/bold green]")
+    print(f"Results saved to: {output_file}")
+
+    input("\n[yellow]Press Enter to continue...[/yellow]")

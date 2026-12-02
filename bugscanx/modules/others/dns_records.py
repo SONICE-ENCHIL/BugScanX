@@ -1,14 +1,22 @@
-from dns import resolver as dns_resolver
-from rich import print
+"""
+DNS Records lookup module for BugScanX.
+"""
 
+import dns.resolver
+from rich import print
 from bugscanx.utils.prompts import get_input
 
 
 def configure_resolver():
-    return dns_resolver.Resolver()
+    """Configure DNS resolver."""
+    resolver = dns.resolver.Resolver()
+    resolver.timeout = 5
+    resolver.lifetime = 5
+    return resolver
 
 
-def resolve_and_print(domain, record_type):
+def resolve_and_print(domain: str, record_type: str):
+    """Resolve and print DNS records."""
     print(f"\n[green] {record_type} Records:[/green]")
     try:
         dns_obj = configure_resolver()
@@ -25,13 +33,16 @@ def resolve_and_print(domain, record_type):
                 print(f"[cyan]- {answer.to_text()}[/cyan]")
         if not found:
             print(f"[yellow] No {record_type} records found[/yellow]")
-    except (dns_resolver.NXDOMAIN, dns_resolver.NoAnswer):
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
         print(f"[yellow] No {record_type} records found[/yellow]")
-    except Exception:
-        print(f"[yellow] Error fetching {record_type} record[/yellow]")
+    except dns.resolver.Timeout:
+        print(f"[yellow] Timeout querying {record_type}[/yellow]")
+    except Exception as e:
+        print(f"[yellow] Error fetching {record_type} record: {e}[/yellow]")
 
 
-def nslookup(domain):
+def nslookup(domain: str):
+    """Perform comprehensive DNS lookup."""
     print(f"[cyan]\n Performing NSLOOKUP for: {domain}[/cyan]")
 
     record_types = [
@@ -41,6 +52,7 @@ def nslookup(domain):
         "MX",
         "NS",
         "TXT",
+        "SOA",
     ]
 
     for record_type in record_types:
@@ -48,9 +60,15 @@ def nslookup(domain):
 
 
 def main():
-    domain = get_input("Enter target")
+    """Main entry point for DNS records module."""
+    from bugscanx import ascii
+    ascii("DNS LOOKUP")
+
+    domain = get_input("Enter target", validators="required")
 
     try:
         nslookup(domain)
     except Exception as e:
         print(f"[red] An error occurred during DNS lookup: {str(e)}[/red]")
+
+    input("\n[yellow]Press Enter to continue...[/yellow]")

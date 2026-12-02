@@ -1,0 +1,121 @@
+# BugScanX Configuration File
+# Copy this file to ~/.config/bugscanx/config.yaml or ./bugscanx.yaml
+
+# Scanner settings
+scanner:
+  default_timeout: 10              # Request timeout in seconds
+  max_threads: 100                 # Maximum concurrent threads/tasks
+  max_concurrent_connections: 500  # Connection pool size
+  follow_redirects: false          # Follow HTTP redirects
+  verify_ssl: false                # Verify SSL certificates
+  user_agent_rotation: true        # Rotate user agents
+  default_ports: [80, 443, 8080, 8443]  # Default ports to scan
+  excluded_ports: []               # Ports to exclude
+  retry_attempts: 3                # Number of retry attempts
+  retry_backoff_factor: 1.5        # Exponential backoff factor
+  retry_backoff_max: 30.0          # Maximum backoff time
+
+# Rate limiting
+rate_limit:
+  enabled: true                    # Enable rate limiting
+  requests_per_second: 10.0        # Global requests per second
+  burst_limit: 20                  # Burst allowance
+  per_domain: true                 # Rate limit per domain
+  per_ip: true                     # Rate limit per IP
+
+# Proxy settings
+proxy:
+  enabled: false                   # Enable proxy
+  http_proxy: null                 # HTTP proxy URL
+  https_proxy: null                # HTTPS proxy URL
+  socks_proxy: null                # SOCKS proxy URL
+  username: null                   # Proxy username
+  password: null                   # Proxy password
+  rotate_proxies: false            # Rotate through proxy list
+  proxy_list: []                   # List of proxies
+
+# Output settings
+output:
+  default_format: "txt"            # Default export format (txt, json, csv, html, sqlite)
+  output_dir: "./results"          # Output directory
+  include_metadata: true           # Include scan metadata
+  include_timestamp: true          # Include timestamp in filename
+  compress_output: false           # Compress output files
+
+# Database settings
+database:
+  enabled: false                   # Enable SQLite database
+  path: "./bugscanx.db"            # Database file path
+  pool_size: 5                     # Connection pool size
+  max_overflow: 10                 # Max overflow connections
+
+# Intelligence sources
+sources:
+  # Enabled subdomain sources (free)
+  subfinder_sources:
+    - "crtsh"
+    - "hackertarget"
+    - "rapiddns"
+    - "anubisdb"
+    - "alienvault"
+    - "certspotter"
+    - "c99"
+    - "dnsdumpster"
+    - "subdomaincenter"
+  
+  # Enabled IP lookup sources (free)
+  iplookup_sources:
+    - "rapiddns"
+    - "yougetsignal"
+    - "viewdns"
+    - "dnslytics"
+
+  # API Keys (set via environment variables or here)
+  # securitytrails_api_key: ""
+  # virustotal_api_key: ""
+  # shodan_api_key: ""
+  # censys_api_id: ""
+  # censys_api_secret: ""
+  # fofa_email: ""
+  # fofa_key: ""
+  # zoomeye_api_key: ""
+  # binaryedge_api_key: ""
+
+# WAF detection
+waf:
+  enabled: true                    # Enable WAF detection
+  aggressive: false                # Aggressive probing (slower but more accurate)
+  custom_signatures: []            # Custom WAF signatures
+
+# Technology fingerprinting
+fingerprint:
+  enabled: true                    # Enable technology fingerprinting
+  include_headers: true            # Analyze HTTP headers
+  include_cookies: true            # Analyze cookies
+  include_html: true               # Analyze HTML body
+  include_scripts: true            # Analyze JavaScript
+  custom_patterns: {}              # Custom fingerprint patterns
+
+# Logging
+logging:
+  level: "INFO"                    # Log level (DEBUG, INFO, WARNING, ERROR)
+  format: "json"                   # Log format (json, text)
+  file_enabled: true               # Enable file logging
+  file_path: "./logs/bugscanx.log" # Log file path
+  file_max_size: 10485760          # Max log file size (10MB)
+  file_backup_count: 5             # Number of backup files
+  console_enabled: true            # Enable console logging
+  syslog_enabled: false            # Enable syslog
+
+# TUI settings
+tui:
+  enabled: false                   # Enable TUI mode
+  theme: "dark"                    # Theme (dark, light)
+  refresh_rate: 10                 # UI refresh rate (Hz)
+  max_results_display: 1000        # Max results to display
+
+# Scheduler
+scheduler:
+  enabled: false                   # Enable scan scheduling
+  timezone: "UTC"                  # Timezone for scheduled scans
+  checkpoint_interval: 60          # Checkpoint interval (seconds)

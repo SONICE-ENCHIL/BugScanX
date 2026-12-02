@@ -1,83 +1,176 @@
+"""
+Interactive prompts for BugScanX.
+"""
+
 import os
-from InquirerPy import get_style
-from InquirerPy.prompts import (
-    ListPrompt as select,
-    FilePathPrompt as filepath,
-    InputPrompt as text,
-    ConfirmPrompt as confirm,
-)
-from .validators import create_validator, VALIDATORS
+from typing import Any, Callable, List, Optional, Union
 
+from InquirerPy import inquirer
+from InquirerPy.base.control import Choice
+from InquirerPy.validator import EmptyInputValidator, NumberValidator, PathValidator
+from rich import print
+from rich.console import Console
 
-DEFAULT_STYLE = get_style(
-    {
-        "question": "#87CEEB",
-        "answer": "#00FF7F",
-        "answered_question": "#808080",
-    },
-    style_override=False,
-)
+console = Console()
 
 
 def get_input(
-    message,
-    input_type="text",
-    default=None,
-    validators=None,
-    choices=None,
-    multiselect=False,
-    transformer=None,
-    style=DEFAULT_STYLE,
-    instruction="",
-    mandatory=True,
-    **kwargs
-):
-    def auto_strip(result):
-        return result.strip() if isinstance(result, str) else result
-    
-    params = {
-        "message": f" {message.strip()}" + (":" if not instruction else ""),
-        "default": "" if default is None else str(default),
-        "qmark": "",
-        "amark": "",
-        "style": style,
-        "instruction": instruction + (":" if instruction else ""),
-        "mandatory": mandatory,
-        "transformer": transformer,
-    }
-    
-    if validators:
-        if isinstance(validators, str) and validators in VALIDATORS:
-            params["validate"] = create_validator(*VALIDATORS[validators])
-        elif isinstance(validators, (list, tuple)):
-            params["validate"] = create_validator(*validators)
-    
-    if input_type == "choice":
-        params.update({
-            "choices": choices,
-            "multiselect": multiselect,
-            "show_cursor": kwargs.get("show_cursor", False),
-        })
-        return select(**params).execute()
-    
-    elif input_type == "file":
-        params["only_files"] = kwargs.get("only_files", True)
-        return auto_strip(filepath(**params).execute())
-    
+    message: str,
+    input_type: str = "text",
+    validators: Optional[Union[str, List[str], Callable]] = None,
+    default: Any = None,
+    mandatory: bool = True,
+    instruction: str = "",
+    multiselect: bool = False,
+    choices: Optional[List[str]] = None,
+    transformer: Optional[Callable] = None,
+) -> Any:
+    """
+    Get user input with validation.
+
+    Args:
+        message: Prompt message
+        input_type: Type of input (text, file, choice, number)
+        validators: Validator(s) to apply
+        default: Default value
+        mandatory: Whether input is required
+        instruction: Additional instruction text
+        multiselect: Whether to allow multiple choices
+        choices: List of choices for choice type
+        transformer: Function to transform result
+
+    Returns:
+        User input value
+    """
+    # Build instruction text
+    full_message = message
+    if instruction:
+        full_message += f" {instruction}"
+    if default is not None:
+        full_message += f" (default: {default})"
+
+    # Determine validator
+    if validators is None:
+        validator = EmptyInputValidator() if mandatory else None
+    elif isinstance(validators, str):
+        if validators == "required":
+            validator = EmptyInputValidator()
+        elif validators == "file":
+            validator = PathValidator(is_file=True, message="File not found")
+        elif validators == "number":
+            validator = NumberValidator(message="Invalid number")
+        elif validators == "cidr":
+            validator = CIDRValidator()
+        else:
+            validator = EmptyInputValidator() if mandatory else None
+    elif isinstance(validators, list):
+        validator = CompositeValidator(validators)
     else:
-        return auto_strip(text(**params).execute())
+        validator = validators
+
+    # Create prompt based on type
+    if input_type == "choice":
+        if multiselect:
+            result = inquirer.checkbox(
+                message=full_message,
+                choices=[Choice(c, name=c) for c in (choices or [])],
+                default=default,
+                validate=validator,
+                instruction=instruction or "Use space to select, enter to confirm",
+            ).execute()
+        else:
+            result = inquirer.select(
+                message=full_message,
+                choices=[Choice(c, name=c) for c in (choices or [])],
+                default=default,
+                validate=validator,
+            ).execute()
+    elif input_type == "file":
+        result = inquirer.filepath(
+            message=full_message,
+            default=default,
+            validate=validator or PathValidator(is_file=True, message="File not found"),
+            only_files=True,
+        ).execute()
+    elif input_type == "number":
+        result = inquirer.number(
+            message=full_message,
+            default=default,
+            validate=validator or NumberValidator(message="Invalid number"),
+        ).execute()
+    else:
+        result = inquirer.text(
+            message=full_message,
+            default=default,
+            validate=validator,
+        ).execute()
+
+    if transformer:
+        result = transformer(result)
+
+    return result
 
 
-def get_confirm(message, default=True, style=DEFAULT_STYLE, **kwargs):
-    return confirm(
-        message=message,
-        default=default,
-        qmark="",
-        amark="",
-        style=style,
-        **kwargs
-    ).execute()
+def get_confirm(message: str, default: bool = False) -> bool:
+    """Get yes/no confirmation."""
+    return inquirer.confirm(message=message, default=default).execute()
+
+
+class CIDRValidator:
+    """Validate CIDR notation."""
+
+    def __call__(self, text: str) -> bool:
+        import ipaddress
+        text = text.strip()
+        if not text:
+            return False
+
+        cidrs = [c.strip() for c in text.split(",")]
+        for cidr in cidrs:
+            if not cidr:
+                continue
+            try:
+                ipaddress.ip_network(cidr, strict=False)
+            except ValueError:
+                raise ValueError(f"Invalid CIDR: {cidr}")
+        return True
+
+
+class CompositeValidator:
+    """Combine multiple validators."""
+
+    def __init__(self, validators: List[Union[str, Callable]]):
+        self.validators = []
+        for v in validators:
+            if isinstance(v, str):
+                if v == "required":
+                    self.validators.append(EmptyInputValidator())
+                elif v == "file":
+                    self.validators.append(PathValidator(is_file=True, message="File not found"))
+                elif v == "number":
+                    self.validators.append(NumberValidator(message="Invalid number"))
+                elif v == "cidr":
+                    self.validators.append(CIDRValidator())
+            else:
+                self.validators.append(v)
+
+    def __call__(self, text: str) -> bool:
+        for validator in self.validators:
+            result = validator(text)
+            if result is not True:
+                raise ValueError(result if isinstance(result, str) else "Validation failed")
+        return True
 
 
 def clear_screen():
-    os.system('cls' if os.name == 'nt' else 'clear')
+    """Clear terminal screen."""
+    os.system('clear' if os.name == 'posix' else 'cls')
+
+
+# Export for backward compatibility
+VALIDATORS = {
+    'required': EmptyInputValidator(),
+    'file': PathValidator(is_file=True, message="File not found"),
+    'number': NumberValidator(message="Invalid number"),
+    'cidr': CIDRValidator(),
+}
